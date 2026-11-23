@@ -22,6 +22,8 @@ import { ReasoningControl } from "./ui/reasoning.js";
 import { $, truncateError, errorMessage, DEBUG } from "./ui/dom.js";
 import { ChatView } from "./ui/chat.js?v=reasoning-language-20261110";
 import { Account } from "./ui/account.js";
+import { SpeakerLanesView } from "./ui/speaker-lanes.js";
+import { CanvasView } from "./ui/canvas.js";
 
 const DEFAULT_VOICE = "Aiden";
 const DEFAULT_INSTRUCTIONS = "You are a friendly voice assistant.";
@@ -89,6 +91,57 @@ const TOOL_DEFS = {
       "are showing you. Use it whenever the user refers to something visual or " +
       "asks you to look.",
     parameters: { type: "object", properties: {}, required: [] },
+  },
+  canvas_add_card: {
+    type: "function",
+    name: "canvas_add_card",
+    description: "Add a fact, decision, action item, diagram, or note to the meeting Canvas. Provide the source conversation item ID if known. Returns the card ID for later edits.",
+    parameters: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["fact", "decision", "action_item", "diagram", "note"] },
+        title: { type: "string" },
+        body: { type: "string" },
+        diagram_type: { type: "string", enum: ["mermaid", "svg"] },
+        diagram_code: { type: "string", description: "Simple Mermaid flowchart or sequence diagram, or inline SVG." },
+        speaker: { type: "string" },
+        source_item_id: { type: "string" },
+        timestamp_ms: { type: "number", description: "Milliseconds from the start of the conversation." },
+        tags: { type: "array", items: { type: "string" } },
+        card_id: { type: "string" },
+      },
+      required: ["kind", "title"],
+      additionalProperties: false,
+    },
+  },
+  canvas_update_card: {
+    type: "function",
+    name: "canvas_update_card",
+    description: "Update the supplied fields of a meeting Canvas card.",
+    parameters: {
+      type: "object",
+      properties: {
+        card_id: { type: "string" },
+        title: { type: "string" },
+        body: { type: "string" },
+        diagram_code: { type: "string" },
+        status: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+      required: ["card_id"],
+      additionalProperties: false,
+    },
+  },
+  canvas_remove_card: {
+    type: "function",
+    name: "canvas_remove_card",
+    description: "Remove a meeting Canvas card by its ID.",
+    parameters: {
+      type: "object",
+      properties: { card_id: { type: "string" } },
+      required: ["card_id"],
+      additionalProperties: false,
+    },
   },
 };
 
@@ -374,6 +427,7 @@ function activeToolDefs() {
   const defs = [];
   if (toolsEnabled.web_search && searchAvailable()) defs.push(TOOL_DEFS.web_search);
   if (toolsEnabled.camera_snapshot) defs.push(TOOL_DEFS.camera_snapshot);
+  defs.push(TOOL_DEFS.canvas_add_card, TOOL_DEFS.canvas_update_card, TOOL_DEFS.canvas_remove_card);
   return defs;
 }
 
@@ -394,6 +448,100 @@ const chat = new ChatView({
     syncMicMuteState();
   },
 });
+
+const workspaceDrawer = $("#chat-panel");
+const workspaceTabs = [$("#history-tab"), $("#lanes-tab"), $("#canvas-tab")];
+/** @type {HTMLInputElement} */
+const listenOnly = $("#meeting-listen-only");
+/** @type {HTMLButtonElement} */
+const askNow = $("#meeting-ask-now");
+/** @type {number | null} */
+let meetingGateGap = null;
+const speakerLanes = new SpeakerLanesView($("#speaker-lanes"), {
+  onGateChange(gapDb) {
+    meetingGateGap = gapDb;
+    client?.sendGateUpdate(gapDb);
+  },
+  onChange(count, unread) {
+    updateWorkspaceBadge("lanes", count, unread);
+    canvas.refreshProvenance();
+  },
+});
+const appShell = $("#app");
+const drawerCanvasPanel = $("#canvas-panel");
+const stageCanvas = $("#stage-canvas");
+const canvas = new CanvasView(drawerCanvasPanel, {
+  getTurnMeta: itemId => speakerLanes.getTurnMeta(itemId),
+  getLatestTurnMeta: () => speakerLanes.getLatestTurnMeta(),
+  onChange: (count, unread) => {
+    updateWorkspaceBadge("canvas", count, unread);
+    syncCanvasStage(count);
+  },
+});
+
+function syncCanvasStage(count = canvas.cards.size) {
+  const hasCards = count > 0;
+  appShell.classList.toggle("has-canvas", hasCards);
+  const drawerCanvasActive = workspaceDrawer.classList.contains("open") &&
+    workspaceTabs[2].getAttribute("aria-selected") === "true";
+  if (hasCards && !drawerCanvasActive) {
+    canvas.mountTo(stageCanvas);
+    stageCanvas.hidden = false;
+  } else {
+    canvas.mountTo(drawerCanvasPanel);
+    stageCanvas.hidden = !hasCards;
+  }
+}
+
+function updateWorkspaceBadge(view, count, unread) {
+  const badge = $(`#${view}-count`);
+  const tab = $(`#${view}-tab`);
+  const current = tab.getAttribute("aria-selected") === "true" && workspaceDrawer.classList.contains("open");
+  badge.textContent = String(count);
+  badge.hidden = count === 0;
+  if (current || count === 0) badge.classList.remove("unread");
+  else if (unread) badge.classList.add("unread");
+}
+
+function clearSelectedWorkspaceBadge() {
+  if (!workspaceDrawer.classList.contains("open")) return;
+  workspaceDrawer.querySelector('[aria-selected="true"] .workspace-tab-count')?.classList.remove("unread");
+}
+
+function selectWorkspaceTab(selected) {
+  for (const tab of workspaceTabs) {
+    const active = tab === selected;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    $(`#${tab.getAttribute("aria-controls")}`).hidden = !active;
+  }
+  workspaceDrawer.classList.toggle("workspace-wide", selected !== workspaceTabs[0]);
+  clearSelectedWorkspaceBadge();
+  syncCanvasStage();
+  if (selected === workspaceTabs[0]) {
+    const history = $("#chat-history");
+    history.scrollTop = history.scrollHeight;
+  }
+}
+
+workspaceTabs.forEach((tab, index) => {
+  tab.addEventListener("click", () => selectWorkspaceTab(tab));
+  tab.addEventListener("keydown", event => {
+    const last = workspaceTabs.length - 1;
+    const positions = { Home: 0, End: last, ArrowLeft: index ? index - 1 : last, ArrowRight: index === last ? 0 : index + 1 };
+    if (!Object.hasOwn(positions, event.key)) return;
+    event.preventDefault();
+    const selected = workspaceTabs[positions[event.key]];
+    selectWorkspaceTab(selected);
+    selected.focus();
+  });
+});
+new MutationObserver(() => {
+  clearSelectedWorkspaceBadge();
+  syncCanvasStage();
+}).observe(workspaceDrawer, { attributeFilter: ["class"] });
+listenOnly.addEventListener("change", () => client?.setCreateResponse(!listenOnly.checked));
+askNow.addEventListener("click", () => client?.requestResponse());
 
 // ── Account / limiter ─────────────────────────────────────────────────────
 // Login chip + daily-limit modal (inert unless the deploy is in LB mode). The
@@ -427,6 +575,7 @@ function syncMicMuteState() {
 /** @param {AppState} next */
 function setState(next) {
   currentState = next;
+  askNow.disabled = next !== "listening";
   mainLanguage.disabled = next === "connecting";
   const view = STATE_VIEWS[next];
   circleBtn.disabled = view.disabled;
@@ -879,6 +1028,12 @@ async function runTool(name, argsJson, callId) {
         console.warn("[tool] camera_snapshot: no frame — camera off or not ready");
         result.output = "The camera is not available right now.";
       }
+    } else if (name === "canvas_add_card") {
+      result.output = JSON.stringify(canvas.addCard(args, callId));
+    } else if (name === "canvas_update_card") {
+      result.output = JSON.stringify(canvas.updateCard(args, callId));
+    } else if (name === "canvas_remove_card") {
+      result.output = JSON.stringify(canvas.removeCard(args, callId));
     } else {
       result.output = `Unknown tool: ${name}`;
     }
@@ -1442,6 +1597,9 @@ async function doStart(audioContext = null) {
 
   chat.clear();
   chat.reset();
+  canvas.reset();
+  speakerLanes.reset();
+  speakerLanes.setGateGap(meetingGateGap ?? 35);
   setState("connecting");
   setCaption("Asking for mic…", "muted");
 
@@ -1465,6 +1623,8 @@ async function doStart(audioContext = null) {
   // The webcam is started on arrival (autoStartCamera), so nothing to do here;
   // a still-pending grant just means the snapshot tool isn't ready yet.
 
+  let conversationStart = performance.now();
+  /** @type {Omit<import("./s2s-realtime-client.js").ClientOptions, "transport">} */
   const common = {
     reasoningEffort: reasoning.effort,
     localVad: settings.localVad,
@@ -1473,14 +1633,32 @@ async function doStart(audioContext = null) {
     capabilitiesUrl: pinnedUrl || undefined,
     instructions: settings.instructions,
     startupGreeting,
+    createResponse: !listenOnly.checked,
     acquireMic: acquireMicStream,
     tools: activeToolDefs(),
     audioOutputId: settings.audioOutputId || "",
+    onDiarizationPrimed: ({ speakers }) => {
+      if (client === c) speakerLanes.setPrimedSpeakers(speakers);
+    },
+    onSpeakerAttributed: (event) => {
+      if (client !== c) return;
+      speakerLanes.addTurn({
+        itemId: event.item_id, text: event.transcript, speakerId: event.speaker_id, speakerSlot: event.speaker_slot,
+        role: "user", speakerNames: event.speakers, isBackground: event.is_background, loudnessDb: event.loudness_db, filled: event.filled,
+        audioStartMs: event.audio_start_ms, audioEndMs: event.audio_end_ms,
+        ...(speakerLanes.getTurnMeta(event.item_id) ? {} : { timestampMs: performance.now() - conversationStart }),
+      });
+    },
+    onDiarizationGateUpdated: ({ gap_db }) => {
+      if (client === c) speakerLanes.setGateGap(gap_db);
+    },
     executeTool: async ({ name, arguments: args, callId }) => {
+      if (client !== c) return { output: "The conversation has ended." };
       chat.onToolCall(name);
-      const result = await runTool(name, args, callId);
-      if (client === c) chat.onToolResult(name, args, result.output, result.image);
-      return result;
+      return runTool(name, args, callId);
+    },
+    onToolResult: ({ name, arguments: args, output, image }) => {
+      if (client === c) chat.onToolResult(name, args, output, image);
     },
     ...(audioContext ? { audioContext } : {}),
   };
@@ -1526,6 +1704,10 @@ async function doStart(audioContext = null) {
 
   c.addEventListener("status", (e) => {
     const detail = /** @type {CustomEvent<{ status: string }>} */ (e).detail;
+    if (detail.status === "connected" && currentState === "connecting") {
+      conversationStart = performance.now();
+      if (meetingGateGap !== null) c.sendGateUpdate(meetingGateGap);
+    }
     onClientStatus(detail.status);
     if (detail.status === "ai-speaking") chat.onAssistantActivity();
   });
@@ -1537,6 +1719,14 @@ async function doStart(audioContext = null) {
   c.addEventListener("transcript", (e) => {
     const d = /** @type {CustomEvent<{ role: "user" | "assistant"; text: string; partial: boolean; itemId?: string; responseId?: string }>} */ (e).detail;
     chat.onTranscript(d);
+    if (client !== c || d.partial || !d.text) return;
+    const itemId = d.role === "assistant" ? (d.responseId ? `assistant:${d.responseId}` : undefined) : d.itemId;
+    const previous = speakerLanes.getTurnMeta(itemId);
+    if (previous && d.role === "user") return;
+    speakerLanes.addTurn({
+      itemId, role: d.role, text: d.text, timestampMs: previous?.timestampMs ?? performance.now() - conversationStart,
+      sourceItemIds: d.role === "assistant" && d.itemId ? [d.itemId] : undefined,
+    });
   });
   c.addEventListener("reasoning-text", (e) => {
     if (client !== c) return;
@@ -1559,10 +1749,21 @@ async function doStart(audioContext = null) {
   c.addEventListener("assistant-heard", (e) => {
     const detail = /** @type {CustomEvent<{ responseId: string; text: string }>} */ (e).detail;
     chat.onAssistantHeard(detail);
+    if (client === c && detail.responseId) {
+      speakerLanes.truncateAssistantTurn(`assistant:${detail.responseId}`, detail.text, performance.now() - conversationStart);
+    }
   });
   c.addEventListener("response-finished", (e) => {
-    const detail = /** @type {CustomEvent<{ responseId: string; status: string; audible?: boolean; transcript?: string; latency?: import("./turn-latency.js").TurnLatency | null }>} */ (e).detail;
+    const detail = /** @type {CustomEvent<{ responseId: string; itemIds?: string[]; status: string; audible?: boolean; transcript?: string; latency?: import("./turn-latency.js").TurnLatency | null }>} */ (e).detail;
     chat.onResponseFinished(detail);
+    if (client === c && detail.transcript && detail.responseId) {
+      const itemId = `assistant:${detail.responseId}`;
+      const previous = speakerLanes.getTurnMeta(itemId);
+      speakerLanes.addTurn({
+        itemId, role: "assistant", text: detail.transcript, sourceItemIds: detail.itemIds,
+        timestampMs: previous?.timestampMs ?? performance.now() - conversationStart,
+      });
+    }
   });
   c.addEventListener("error", (e) => {
     const detail = /** @type {CustomEvent<{ error: unknown }>} */ (e).detail;

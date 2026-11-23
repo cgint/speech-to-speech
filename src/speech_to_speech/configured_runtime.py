@@ -53,10 +53,10 @@ def _validate_counts(config: ResolvedConfig) -> None:
 def _adapt(config: ResolvedConfig) -> dict[str, ParsedArguments]:
     from speech_to_speech import s2s_pipeline as pipeline_module
     from speech_to_speech.arguments_classes.local_audio_arguments import LocalAudioArguments
-    from speech_to_speech.arguments_classes.module_arguments import ModuleArguments
+    from speech_to_speech.arguments_classes.module_arguments import STT_CHOICES, ModuleArguments
     from speech_to_speech.arguments_classes.realtime_server_arguments import RealtimeServerArguments
     from speech_to_speech.arguments_classes.vad_arguments import VADHandlerArguments
-    from speech_to_speech.backend_registry import LLM_BACKENDS, STT_BACKENDS, TTS_BACKENDS, BackendSelection
+    from speech_to_speech.backend_registry import LLM_BACKENDS, TTS_BACKENDS, BackendSelection
 
     adapted = {}
     for name, pipeline in config.pipelines.items():
@@ -80,8 +80,10 @@ def _adapt(config: ResolvedConfig) -> dict[str, ParsedArguments]:
         )
         if options.get("diarization") and options.get("diarization_model_name") is None:
             options["diarization_model_name"] = "nvidia/Nemotron-3-Diarization"
+        if isinstance(options.get("diarization_prime"), list):
+            options["diarization_prime"] = ",".join(options["diarization_prime"])
         selections = {}
-        for kind, registry in (("stt", STT_BACKENDS), ("llm", LLM_BACKENDS), ("tts", TTS_BACKENDS)):
+        for kind, registry in (("stt", STT_CHOICES), ("llm", LLM_BACKENDS), ("tts", TTS_BACKENDS)):
             stage = pipeline.stages[kind]
             spec = registry[stage.backend]
             settings = deepcopy(stage.settings)

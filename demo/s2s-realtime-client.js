@@ -46,7 +46,23 @@
  * @property {string} [audioOutputId]
  * @property {number} [playbackBufferMs] WebSocket startup reserve; applies on the next connection.
  * @property {boolean} [localVad] Locally duck playback on speech candidates (default true).
+ * @property {boolean} [createResponse] Automatically answer finished speech turns (default true).
+ * @property {(event: {speakers: import("./ui/speaker-lanes.js").Speaker[]}) => void} [onDiarizationPrimed]
+ * @property {(event: SpeakerAttribution) => void} [onSpeakerAttributed]
+ * @property {(event: {gap_db: number}) => void} [onDiarizationGateUpdated]
  * @property {(call: {name: string, arguments: string, callId: string}) => Promise<{output: string, image?: string}>} [executeTool]
+ * @property {(result: {name: string, arguments: string, callId: string, output: string, image?: string}) => void} [onToolResult]
+ * @typedef {Object} SpeakerAttribution
+ * @property {string} item_id
+ * @property {string} [transcript]
+ * @property {string | number | null} [speaker_id]
+ * @property {number | null} [speaker_slot]
+ * @property {string[]} [speakers]
+ * @property {boolean} [is_background]
+ * @property {number | null} [loudness_db]
+ * @property {boolean} [filled]
+ * @property {number | null} [audio_start_ms]
+ * @property {number | null} [audio_end_ms]
  */
 
 import { readTurnLatency } from "./turn-latency.js";
@@ -180,6 +196,7 @@ export class S2sRealtimeClient extends EventTarget {
     this._userTranscriptByItem = new Map();
     this._userSnapshotByItem = new Map();
     this._currentUserItemId = "";
+    this._lastCompletedUserItemId = "";
     this._userAudioRecorder = new SentAudioRecorder({ sampleRate: AUDIO_SAMPLE_RATE });
     this._debug = (() => {
       try { return localStorage.getItem("s2s.debug") === "1"; } catch { return false; }
@@ -290,18 +307,20 @@ export class S2sRealtimeClient extends EventTarget {
     });
 
     const initialEffort = this.options.reasoningEffort;
+    const initialCreateResponse = this.options.createResponse;
     try {
       await this._session.connect({ apiKey: "s2s-local", url });
     } catch (error) {
       throw connectionError(error);
     }
     if (this.options.reasoningEffort !== initialEffort) this.setReasoningEffort(this.options.reasoningEffort);
+    if (this.options.createResponse !== initialCreateResponse) this.setCreateResponse(this.options.createResponse);
     // Send the choice explicitly as well as in the SDK's initial config. This
     // guarantees it reaches the split pipeline before the first mic frames.
     this._sendLanguageUpdate(this.options.language || "auto");
     if (this.options.transport === "webrtc") this._attachRtcOutput();
     const greeting = this.options.startupGreeting?.trim();
-    if (greeting) {
+    if (greeting && this.options.createResponse !== false) {
       this._responseRequested = true;
       this._session.sendMessage(greeting);
     }
@@ -362,7 +381,9 @@ export class S2sRealtimeClient extends EventTarget {
             model: "whisper-1",
             ...this._languageConfig(this.options.language || "auto"),
           },
-          turnDetection: { type: "server_vad", interruptResponse: true },
+          turnDetection: {
+            type: "server_vad", interruptResponse: true, createResponse: this.options.createResponse !== false,
+          },
           noiseReduction: null,
         },
         output: {
@@ -384,11 +405,13 @@ export class S2sRealtimeClient extends EventTarget {
         const callId = details?.toolCall?.callId || "";
         const argumentsJson = JSON.stringify(args ?? {});
         if (!this.options.executeTool) throw new Error(`No executor for ${definition.name}`);
-        const result = await this.options.executeTool({
+        const call = {
           name: definition.name,
           arguments: argumentsJson,
           callId,
-        });
+        };
+        const result = await this.options.executeTool(call);
+        this.options.onToolResult?.({ ...call, ...result });
         if (result.image) this._session?.addImage(result.image, { triggerResponse: false });
         return result.output;
       },
@@ -698,6 +721,20 @@ export class S2sRealtimeClient extends EventTarget {
     if (typeof type !== "string") return;
     if (this._debug) console.debug(`[${this.options.transport}]`, event);
     switch (type) {
+      case "speech_to_speech.diarization.primed":
+        this.options.onDiarizationPrimed?.(event);
+        break;
+      case "speech_to_speech.speaker.attributed":
+        this.options.onSpeakerAttributed?.(event);
+        if (event.is_background === true && event.item_id
+            && event.item_id === this._lastCompletedUserItemId && !this._currentUserItemId
+            && this._status === "processing" && !this._activeResponseId && !this._responseRequested) {
+          this._setStatus("connected");
+        }
+        break;
+      case "speech_to_speech.diarization.gate_updated":
+        this.options.onDiarizationGateUpdated?.(event);
+        break;
       case "speech_to_speech.reasoning.delta":
         if (typeof event.response_id === "string" && typeof event.delta === "string"
             && (event.kind === "reasoning" || event.kind === "summary")) {
@@ -732,6 +769,7 @@ export class S2sRealtimeClient extends EventTarget {
         }
         const itemId = typeof event.item_id === "string" ? event.item_id : "";
         this._currentUserItemId = itemId;
+        this._lastCompletedUserItemId = "";
         if (this.options.transport === "websocket") {
           this._userAudioRecorder.speechStarted({
             itemId,
@@ -800,11 +838,12 @@ export class S2sRealtimeClient extends EventTarget {
         const isCurrentUserItem = this._currentUserItemId
           ? Boolean(itemId) && itemId === this._currentUserItemId
           : true;
+        if (isCurrentUserItem) this._lastCompletedUserItemId = itemId;
         if (text || hadPartial) this.dispatchEvent(new CustomEvent("transcript", { detail: {
           role: "user", text, partial: false, itemId,
         } }));
         if (
-          !text
+          (!text || this.options.createResponse === false)
           && isCurrentUserItem
           && this._status === "processing"
           && !this._activeResponseId
@@ -858,7 +897,7 @@ export class S2sRealtimeClient extends EventTarget {
           const previous = this._asstFullByResp.get(responseId) || "";
           this._asstFullByResp.set(responseId, previous ? `${previous} ${segment}` : segment);
           this.dispatchEvent(new CustomEvent("transcript", { detail: {
-            role: "assistant", text: this._asstFullByResp.get(responseId), partial: false, responseId,
+            role: "assistant", text: this._asstFullByResp.get(responseId), partial: false, responseId, itemId: event.item_id,
           } }));
         }
         break;
@@ -873,8 +912,10 @@ export class S2sRealtimeClient extends EventTarget {
         this._aiSpeaking = false;
         if (this._status === "ai-speaking" || this._status === "processing") this._setStatus("connected");
         const transcript = extractResponseTranscript(event.response) || this._asstDisplay(responseId) || "";
+        const itemIds = (event.response?.output ?? []).filter(item => item.role === "assistant" && item.id).map(item => item.id);
         this.dispatchEvent(new CustomEvent("response-finished", { detail: {
           responseId,
+          itemIds,
           status: event.response?.status ?? "completed",
           audible: this._audibleResponses.has(responseId),
           latency: readTurnLatency(event.response),
@@ -936,6 +977,29 @@ export class S2sRealtimeClient extends EventTarget {
     if (this._transport?.status === "connected") {
       this._transport.sendEvent({ type: "session.update", session: { type: "realtime", reasoning } });
     }
+  }
+
+  /** @param {number} gapDb */
+  sendGateUpdate(gapDb) {
+    if (this._transport?.status !== "connected") return;
+    this._transport.sendEvent({ type: "speech_to_speech.diarization.gate_update", gap_db: gapDb });
+  }
+
+  /** @param {boolean} enabled */
+  setCreateResponse(enabled) {
+    this.options.createResponse = enabled;
+    // Agent updates reuse the initial config when applying voice or tool changes.
+    if (this._session) this._session.options.config.audio.input.turnDetection.createResponse = enabled;
+    if (this._transport?.status !== "connected") return;
+    this._transport.sendEvent({
+      type: "session.update",
+      session: {
+        type: "realtime",
+        audio: { input: { turn_detection: {
+          type: "server_vad", interrupt_response: true, create_response: enabled,
+        } } },
+      },
+    });
   }
 
   /** @param {string} language */

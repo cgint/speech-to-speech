@@ -5,6 +5,8 @@ from typing import Optional
 from speech_to_speech.arguments_classes.w2v_stv_arguments import Wav2Vec2STVHandlerArguments
 from speech_to_speech.backend_registry import LLM_BACKENDS, STT_BACKENDS, TTS_BACKENDS
 
+STT_CHOICES = STT_BACKENDS
+
 _AUDIO_INPUT_LLM_BACKENDS = ", ".join(
     name for name, spec in LLM_BACKENDS.items() if spec.capabilities.supports_audio_input
 )
@@ -56,6 +58,22 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
     diarization_threshold: float = field(
         default=0.5, metadata={"help": "Speaker activity probability cutoff, between 0 and 1."}
     )
+    diarization_prime: Optional[str] = field(
+        default=None,
+        metadata={"action": "append", "help": "Prime named speakers with repeatable or comma-separated NAME=clip.wav."},
+    )
+    diarization_prime_dir: Optional[str] = field(
+        default=None, metadata={"help": "Directory of WAV clips named after the speakers to prime."}
+    )
+    diarization_loudness_gate: bool = field(
+        default=False, metadata={"help": "Enable adaptive loudness gating and neighbour speaker attribution."}
+    )
+    diarization_gate_gap_db: float = field(
+        default=35.0, metadata={"help": "Loudness cutoff in dB below the rolling P90 reference."}
+    )
+    diarization_neighbour_max_gap_s: float = field(
+        default=1.0, metadata={"help": "Maximum gap in seconds for neighbour speaker attribution."}
+    )
     detect_llm_output_language: bool = field(
         default=False,
         metadata={
@@ -79,7 +97,7 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
     stt: Optional[str] = field(
         default="parakeet-tdt",
         metadata={
-            "choices": tuple(STT_BACKENDS),
+            "choices": tuple(STT_CHOICES),
             "help": "The STT to use. Use 'none' to send VAD audio directly to an audio-input LLM. "
             f"Audio-input LLM backends: {_AUDIO_INPUT_LLM_BACKENDS}. Select an explicitly audio-capable "
             "model with --model_name. Default is 'parakeet-tdt'.",
@@ -128,9 +146,7 @@ class ModuleArguments(Wav2Vec2STVHandlerArguments):
     )
     enable_live_transcription: bool = field(
         default=True,
-        metadata={
-            "help": "Enable live transcription display while user is speaking (works with parakeet-tdt). Default is true."
-        },
+        metadata={"help": "Enable live transcription display while user is speaking. Default is true."},
     )
     live_transcription_update_interval: float = field(
         default=0.5,

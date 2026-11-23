@@ -1,6 +1,11 @@
 from dataclasses import dataclass, field
 from typing import Optional
 
+PARAKEET_ULTRA_MLX_MODEL = "selcukkubur/parakeet-ultra-mlx"
+PARAKEET_V3_MLX_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
+
+_MODEL_HELP = "Parakeet model identifier. On Apple Silicon, 'ultra' and 'v3' select the corresponding MLX checkpoints."
+
 
 @dataclass
 class ParakeetTDTSTTHandlerArguments:
@@ -15,7 +20,7 @@ class ParakeetTDTSTTHandlerArguments:
     parakeet_tdt_model_name: Optional[str] = field(
         default=None,
         metadata={
-            "help": "The Parakeet TDT model to use. Defaults to 'mlx-community/parakeet-tdt-0.6b-v3' "
+            "help": f"{_MODEL_HELP} Defaults to '{PARAKEET_V3_MLX_MODEL}' "
             "for MPS or 'nvidia/parakeet-tdt-0.6b-v3' for CUDA/CPU."
         },
     )
@@ -33,4 +38,12 @@ class ParakeetTDTSTTHandlerArguments:
             "automatically; this value does not constrain transcription or replace detected language metadata. "
             "Use 'auto' or leave unset for automatic language detection."
         },
+    )
+
+
+@dataclass
+class ParakeetUltraSTTHandlerArguments(ParakeetTDTSTTHandlerArguments):
+    parakeet_tdt_model_name: str = field(
+        default=PARAKEET_ULTRA_MLX_MODEL,
+        metadata={"help": f"{_MODEL_HELP} Defaults to '{PARAKEET_ULTRA_MLX_MODEL}'."},
     )

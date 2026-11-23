@@ -115,14 +115,20 @@ export class ChatView {
 
   _openPanel() {
     this._panelOpen = true;
+    this._chatPanel.inert = false;
     this._chatPanel.classList.add("open");
+    this._chatBtn.setAttribute("aria-expanded", "true");
     this._chatBadge.classList.remove("visible");
     this._scrollToBottom();
   }
 
   _closePanel() {
+    const restoreFocus = this._chatPanel.contains(document.activeElement);
     this._panelOpen = false;
+    this._chatPanel.inert = true;
     this._chatPanel.classList.remove("open");
+    this._chatBtn.setAttribute("aria-expanded", "false");
+    if (restoreFocus) this._chatBtn.focus();
   }
 
   // Coalesce scroll-to-bottom: a burst of cumulative transcript deltas would

@@ -41,7 +41,9 @@ from openai.types.realtime.realtime_conversation_item_user_message import (
 )
 from openai.types.realtime.realtime_server_event import ConversationItemRetrieved
 from openai.types.responses import ResponseReasoningItem
+from pydantic import Field
 
+from speech_to_speech.api.openai_realtime.diarization_events import SpeakerAttributedEvent
 from speech_to_speech.api.openai_realtime.handlers.base import RealtimeBaseHandler
 from speech_to_speech.api.openai_realtime.input_state import (
     InputItemState,
@@ -64,8 +66,15 @@ from speech_to_speech.utils.utils import is_out_of_band, response_wants_audio
 
 if TYPE_CHECKING:
     from speech_to_speech.api.openai_realtime.service import ServerEvent
+    from speech_to_speech.pipeline.speaker_metadata import SpeakerAttribution
 
 logger = logging.getLogger(__name__)
+
+
+class AttributedTranscriptionCompletedEvent(ConversationItemInputAudioTranscriptionCompletedEvent):
+    """Keep the speaker event on its transcription until the revision commits."""
+
+    speaker_event: SpeakerAttributedEvent = Field(exclude=True)
 
 
 def _transcript_words(transcript: str) -> list[tuple[str, str]]:
@@ -189,8 +198,9 @@ class ConversationHandler(RealtimeBaseHandler):
         # Committed speech is already on the wire while STT still owns its
         # input state; its Chat entry is only written when transcription ends.
         committed_input = event.item_id in st.input_items and event.item_id in st.acknowledged_item_ids
-        empty_input = st.published_input_transcripts.pop(event.item_id, None) == ""
-        if removed is None and not committed_input and not empty_input and not unheard:
+        st.published_input_transcripts.pop(event.item_id, None)
+        protocol_only_input = st.protocol_only_input_transcripts.pop(event.item_id, None) is not None
+        if removed is None and not committed_input and not protocol_only_input and not unheard:
             error = self.make_error(
                 f"No conversation item with id '{event.item_id}' found.", "conversation_item_not_found"
             )
@@ -218,6 +228,7 @@ class ConversationHandler(RealtimeBaseHandler):
         st.assistant_audio_cuts.pop(event.item_id, None)
         self._service.audio._release_input_item_state_by_id(conn_id, event.item_id)
         retained_ids = chat.item_ids() | chat.unheard_assistant_item_ids() | st.input_items.keys()
+        retained_ids.update(st.protocol_only_input_transcripts)
         st.acknowledged_item_ids = [item_id for item_id in st.acknowledged_item_ids if item_id in retained_ids]
         if removed is not None and removed.type == "function_call" and removed.call_id is not None:
             st.input_turn_by_call_id.pop(removed.call_id, None)
@@ -259,6 +270,8 @@ class ConversationHandler(RealtimeBaseHandler):
         """Return the wire form of an item the client has seen and the server still holds."""
         st = self._state(conn_id)
         published = st.published_input_transcripts
+        if item_id in st.protocol_only_input_transcripts:
+            return self._user_audio_item(item_id, st.protocol_only_input_transcripts[item_id])
         if item_id not in st.acknowledged_item_ids and item_id not in published:
             return None
 
@@ -297,10 +310,6 @@ class ConversationHandler(RealtimeBaseHandler):
         if item_id in st.input_items:
             # Committed speech whose transcription has not finished yet.
             return self._user_audio_item(item_id, None)
-        if published.get(item_id) == "":
-            # An empty transcript never enters the chat, but the client was
-            # told about the item and its empty completed transcription.
-            return self._user_audio_item(item_id, "")
         if item_id in st.runtime_config.chat.unheard_assistant_item_ids():
             # A reply nobody heard is kept out of model history, but like a
             # truncation to 0 ms it still exists, with nothing heard.
@@ -386,6 +395,7 @@ class ConversationHandler(RealtimeBaseHandler):
         st = self._state(conn_id)
         chat = st.runtime_config.chat
         retained_ids = chat.item_ids() | chat.unheard_assistant_item_ids() | st.input_items.keys()
+        retained_ids.update(st.protocol_only_input_transcripts)
         retained_ids.update(str(item["item_id"]) for item in st.pending_text_outputs)
         retained_ids.update(call.id for call in st.pending_function_calls.values() if call.id is not None)
         st.acknowledged_item_ids = [
@@ -601,6 +611,33 @@ class ConversationHandler(RealtimeBaseHandler):
                 ),
             )
         ]
+
+    def attach_speaker_event(
+        self,
+        completed: ConversationItemInputAudioTranscriptionCompletedEvent,
+        attribution: SpeakerAttribution,
+    ) -> AttributedTranscriptionCompletedEvent:
+        background = getattr(attribution, "is_background", False)
+        slots: tuple[int, ...] = getattr(attribution, "speaker_slots", ())
+        speakers = list(getattr(attribution, "speakers", ()))
+        if not slots and not background and attribution.available:
+            slots = tuple(sorted({interval.speaker for interval in attribution.intervals}))
+        if not speakers:
+            speakers = [f"speaker_{slot}" for slot in slots]
+        speaker_event = SpeakerAttributedEvent(
+            event_id=self._next_event_id(),
+            item_id=completed.item_id,
+            transcript=completed.transcript,
+            speaker_id=speakers[0] if len(speakers) == 1 else None,
+            speaker_slot=slots[0] if len(slots) == 1 else None,
+            speakers=speakers,
+            is_background=background,
+            loudness_db=getattr(attribution, "loudness_db", None),
+            filled=getattr(attribution, "filled", False),
+            audio_start_ms=getattr(attribution, "audio_start_ms", None),
+            audio_end_ms=getattr(attribution, "audio_end_ms", None),
+        )
+        return AttributedTranscriptionCompletedEvent(**completed.model_dump(), speaker_event=speaker_event)
 
     def on_transcription_failed(
         self,

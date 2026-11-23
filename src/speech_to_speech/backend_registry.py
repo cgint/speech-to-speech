@@ -40,6 +40,7 @@ from speech_to_speech.arguments_classes.orukeet_stt_arguments import OrukeetSTTH
 from speech_to_speech.arguments_classes.paraformer_stt_arguments import ParaformerSTTHandlerArguments
 from speech_to_speech.arguments_classes.parakeet_tdt_arguments import (
     ParakeetTDTSTTHandlerArguments,
+    ParakeetUltraSTTHandlerArguments,
 )
 from speech_to_speech.arguments_classes.parakeet_unified_stt_arguments import (
     ParakeetUnifiedSTTHandlerArguments,
@@ -426,6 +427,13 @@ STT_BACKENDS = build_backend_registry(
             "parakeet-tdt",
             "stt",
             ParakeetTDTSTTHandlerArguments,
+            _create_parakeet,
+            config_prefix="parakeet_tdt",
+        ),
+        BackendSpec(
+            "parakeet-ultra",
+            "stt",
+            ParakeetUltraSTTHandlerArguments,
             _create_parakeet,
             config_prefix="parakeet_tdt",
         ),

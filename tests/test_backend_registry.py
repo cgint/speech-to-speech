@@ -105,6 +105,15 @@ def test_parakeet_session_language_selection_remains_unsupported():
     assert s2s_pipeline._stt_session_languages(selection, SimpleNamespace()) == set()
 
 
+def test_parakeet_ultra_registry_uses_ultra_defaults_and_parakeet_factory():
+    ultra = STT_BACKENDS["parakeet-ultra"]
+    tdt = STT_BACKENDS["parakeet-tdt"]
+
+    assert ultra.create_handler is tdt.create_handler
+    assert ultra.config_prefix == tdt.config_prefix
+    assert ultra.normalize(ultra.config_type())["model_name"] == "selcukkubur/parakeet-ultra-mlx"
+
+
 def test_language_coverage_uses_loaded_metadata_and_native_language_tables():
     from speech_to_speech.STT.parakeet_tdt_handler import SUPPORTED_LANGUAGES, ParakeetTDTSTTHandler
     from speech_to_speech.TTS.kokoro_handler import KOKORO_NATIVE_LANGUAGES, KokoroTTSHandler

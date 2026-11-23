@@ -21,6 +21,7 @@ import json
 import time
 from queue import Empty
 from threading import Event as ThreadingEvent
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
@@ -59,6 +60,7 @@ from speech_to_speech.pipeline.events import (  # noqa: E402
     ResponseFailedEvent,
     SpeechStartedEvent,
     TokenUsageEvent,
+    TranscriptionCompletedEvent,
 )
 from speech_to_speech.pipeline.history import ResponseHistory  # noqa: E402
 from speech_to_speech.pipeline.messages import (  # noqa: E402
@@ -67,6 +69,7 @@ from speech_to_speech.pipeline.messages import (  # noqa: E402
     AssistantToolCallPart,
     AudioOutput,
 )
+from speech_to_speech.pipeline.speaker_metadata import SpeakerAttribution  # noqa: E402
 from tests.openai_realtime.conftest import make_pipeline_unit  # noqa: E402
 
 from .test_openai_client import _ServerEnv  # noqa: E402
@@ -1007,6 +1010,65 @@ class _DataChannelInbox:
 
 
 class TestWebRTCLoopback:
+    async def test_diarization_events_over_data_channel(self, server_env):
+        worker = Mock(diarizer=SimpleNamespace(primed_speakers={0: "Émilie"}))
+        worker.set_gate_gap_db.return_value = 80.0
+        server_env.service.diarization_worker = worker
+
+        pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+        try:
+            dc = pc.createDataChannel("oai-events")
+            inbox = _DataChannelInbox(dc)
+            gate_update = "speech_to_speech.diarization.gate_update"
+
+            @dc.on("open")
+            def on_open():
+                dc.send(json.dumps({"type": gate_update, "gap_db": 100}))
+
+            pc.addTransceiver("audio", direction="recvonly")
+            await pc.setLocalDescription(await pc.createOffer())
+            async with httpx2.AsyncClient() as client:
+                response = await client.post(
+                    f"http://127.0.0.1:{server_env.port}/v1/realtime/calls",
+                    content=pc.localDescription.sdp,
+                    headers={"Content-Type": "application/sdp"},
+                    timeout=10.0,
+                )
+            assert response.status_code == 201
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=response.text, type="answer"))
+
+            primed = await inbox.wait_for("speech_to_speech.diarization.primed")
+            updated = await inbox.wait_for("speech_to_speech.diarization.gate_updated")
+            assert [event["type"] for event in inbox.events[:3]] == [
+                "session.created",
+                "speech_to_speech.diarization.primed",
+                "speech_to_speech.diarization.gate_updated",
+            ]
+            assert primed["speakers"] == [{"slot": 0, "name": "Émilie", "primed": True}]
+            assert updated["gap_db"] == 80.0
+
+            dc.send(json.dumps({"type": gate_update, "event_id": "invalid_gate", "gap_db": "invalid"}))
+            error = await inbox.wait_for("error")
+            assert error["error"]["type"] == "unknown_or_invalid_event"
+            assert error["error"]["event_id"] == "invalid_gate"
+            worker.set_gate_gap_db.assert_called_once_with(100.0)
+
+            server_env.text_output_queue.put(
+                TranscriptionCompletedEvent(
+                    transcript="Bonjour",
+                    speaker_attribution=SpeakerAttribution(speaker_slots=(0,), speakers=("Émilie",), loudness_db=-42),
+                )
+            )
+            completed = await inbox.wait_for("conversation.item.input_audio_transcription.completed")
+            attributed = await inbox.wait_for("speech_to_speech.speaker.attributed")
+            assert attributed["item_id"] == completed["item_id"]
+            assert attributed["transcript"] == "Bonjour"
+            assert attributed["speaker_id"] == "Émilie"
+            assert attributed["speaker_slot"] == 0
+            assert attributed["loudness_db"] == -42.0
+        finally:
+            await pc.close()
+
     async def test_cancelled_close_keeps_teardown_running(self, monkeypatch):
         server_pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         teardown_started = asyncio.Event()

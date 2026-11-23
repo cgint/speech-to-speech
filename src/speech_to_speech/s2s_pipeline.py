@@ -20,7 +20,7 @@ from transformers import HfArgumentParser
 from speech_to_speech.api.openai_realtime.pipeline_unit import NotifyingQueue, OutputSignal, PipelineUnit
 from speech_to_speech.arguments_classes.language_model_arguments import MLX_DEFAULT_LM_MODEL
 from speech_to_speech.arguments_classes.local_audio_arguments import LocalAudioArguments
-from speech_to_speech.arguments_classes.module_arguments import ModuleArguments
+from speech_to_speech.arguments_classes.module_arguments import STT_CHOICES, ModuleArguments
 from speech_to_speech.arguments_classes.realtime_server_arguments import (
     LocalRealtimeServerArguments,
     RealtimeServerArguments,
@@ -28,7 +28,6 @@ from speech_to_speech.arguments_classes.realtime_server_arguments import (
 from speech_to_speech.arguments_classes.vad_arguments import VADHandlerArguments
 from speech_to_speech.backend_registry import (
     LLM_BACKENDS,
-    STT_BACKENDS,
     TTS_BACKENDS,
     BackendSelection,
     BackendSpec,
@@ -151,7 +150,7 @@ def _parse_selected_cli_configs(
 
     selected_types = {spec.config_type for spec in selected_specs}
     inactive_types: list[type[Any]] = []
-    for registry in (STT_BACKENDS, LLM_BACKENDS, TTS_BACKENDS):
+    for registry in (STT_CHOICES, LLM_BACKENDS, TTS_BACKENDS):
         for spec in registry.values():
             if spec.config_type not in selected_types and spec.config_type not in inactive_types:
                 inactive_types.append(spec.config_type)
@@ -202,7 +201,7 @@ def parse_arguments(
     else:
         _pre = argparse.ArgumentParser(prog=f"speech-to-speech {command}", add_help=False)
         _pre.add_argument("--mac-optimal-settings", action="store_true")
-        _pre.add_argument("--stt", choices=tuple(STT_BACKENDS))
+        _pre.add_argument("--stt", choices=tuple(STT_CHOICES))
         _pre.add_argument("--llm_backend", "--llm-backend", choices=tuple(LLM_BACKENDS))
         _pre.add_argument("--tts", choices=tuple(TTS_BACKENDS))
         _pre_args = _pre.parse_known_args(pipeline_args)[0]
@@ -213,7 +212,7 @@ def parse_arguments(
 
     selected_specs = []
     for registry, name in (
-        (STT_BACKENDS, _stt_name),
+        (STT_CHOICES, _stt_name),
         (LLM_BACKENDS, _llm_name),
         (TTS_BACKENDS, _tts_name),
     ):
@@ -267,6 +266,8 @@ def parse_arguments(
         )
 
     module_kwargs = by_type[ModuleArguments]
+    if isinstance(module_kwargs.diarization_prime, list):
+        module_kwargs.diarization_prime = ",".join(module_kwargs.diarization_prime)
     if module_kwargs.diarization and module_kwargs.diarization_model_name is None:
         module_kwargs.diarization_model_name = "nvidia/Nemotron-3-Diarization"
     module_kwargs.stt = _stt_name
@@ -452,12 +453,31 @@ def _build_handlers(
         if diarizer.sample_rate != vad_handler_kwargs.sample_rate:
             raise ValueError("Diarization and VAD must use the same audio sample rate.")
         diarizer.warmup()
+        if module_kwargs.diarization_prime or module_kwargs.diarization_prime_dir:
+            from speech_to_speech.diarization.priming import load_prime_clips, prime_diarizer
+
+            specs = (
+                [spec.strip() for spec in module_kwargs.diarization_prime.split(",")]
+                if module_kwargs.diarization_prime
+                else []
+            )
+            clips = load_prime_clips(specs, module_kwargs.diarization_prime_dir)
+            prime_diarizer(diarizer, clips)
+
+        worker_kwargs: dict[str, Any] = {}
+        if module_kwargs.diarization_loudness_gate:
+            from speech_to_speech.diarization.gating import LevelGate, NeighbourAttributor
+
+            worker_kwargs["level_gate"] = LevelGate(gap_db=module_kwargs.diarization_gate_gap_db)
+            worker_kwargs["neighbour_attributor"] = NeighbourAttributor(
+                max_gap_s=module_kwargs.diarization_neighbour_max_gap_s
+            )
         logger.info(
             "Diarization ready: device=%s mode=%s; speaker labels will accompany completed transcriptions",
             diarization_device,
             module_kwargs.diarization_streaming_mode,
         )
-        vad.diarization_worker = DiarizationWorker(diarizer, stop_event)
+        vad.diarization_worker = DiarizationWorker(diarizer, stop_event, **worker_kwargs)
         if resource_ledger is not None:
             # The worker takes ownership after all model preparation succeeds.
             resource_ledger.remove(diarizer)
@@ -588,6 +608,7 @@ def _stt_session_languages(selection: BackendSelection, handler: Any) -> set[str
         return set(modules[type(handler).__module__].SUPPORTED_LANGUAGES)
     if selection.name in {
         "parakeet-tdt",
+        "parakeet-ultra",
         "parakeet-unified",
         "paraformer",
         "openai-realtime",
@@ -678,6 +699,7 @@ def _build_pipeline_unit(
     for h in handlers:
         h.pipeline_index = index
         h.turn_latency_store = turn_latency_store
+    service.diarization_worker = getattr(handlers[0], "diarization_worker", None)
 
     # Validate only against language sets already known to the active backends.
     # The fixed suffix is STT → [notifier] → LM → processor → TTS → [visemes].
@@ -712,7 +734,8 @@ def _build_pipeline_unit(
 
     for selection, handler in ((stt_selection, stt_handler), (tts_selection, tts_handler)):
         kind = selection.kind
-        capabilities = backend_language_capabilities(kind, selection.name, selection.config, handler)
+        capability_backend = "parakeet-tdt" if selection.name == "parakeet-ultra" else selection.name
+        capabilities = backend_language_capabilities(kind, capability_backend, selection.config, handler)
         if not isinstance(getattr(handler, "language_capabilities", None), SpeechLanguageCapabilities):
             handler.language_capabilities = capabilities
         declared = getattr(module_kwargs, f"{kind}_supported_languages")

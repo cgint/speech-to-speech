@@ -12,6 +12,7 @@ import time
 from queue import Empty, Queue
 from threading import Event as ThreadingEvent
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -56,6 +57,7 @@ from speech_to_speech.pipeline.messages import (
     GenerateResponseRequest,
     ResponsePrefetchTransaction,
 )
+from speech_to_speech.pipeline.speaker_metadata import SpeakerAttribution
 from speech_to_speech.pipeline.speculative_turns import SpeculativeTurnTracker
 from speech_to_speech.speech_languages import SpeechLanguageCapabilities
 from speech_to_speech.TTS.qwen3_tts_handler import Qwen3TTSHandler
@@ -243,6 +245,47 @@ class TestConnection:
                 assert msg["event_id"].startswith("event_")
                 assert msg["session"]["id"].startswith("session_")
 
+    def test_diarization_events_over_websocket(self, setup):
+        app, service, _, _, text_output_queue, *_ = setup
+        worker = Mock(diarizer=SimpleNamespace(primed_speakers={0: "Émilie"}))
+        worker.set_gate_gap_db.return_value = 80.0
+        service.diarization_worker = worker
+
+        with TestClient(app) as client, client.websocket_connect("/v1/realtime") as ws:
+            gate_update = "speech_to_speech.diarization.gate_update"
+            ws.send_json({"type": gate_update, "event_id": "invalid_gate", "gap_db": "invalid"})
+            assert ws.receive_json()["type"] == "session.created"
+            primed = ws.receive_json()
+            assert primed["type"] == "speech_to_speech.diarization.primed"
+            assert primed["speakers"] == [{"slot": 0, "name": "Émilie", "primed": True}]
+
+            error = ws.receive_json()
+            assert error["type"] == "error"
+            assert error["error"]["type"] == "unknown_or_invalid_event"
+            assert error["error"]["event_id"] == "invalid_gate"
+            worker.set_gate_gap_db.assert_not_called()
+
+            ws.send_json({"type": gate_update, "gap_db": 100})
+            updated = ws.receive_json()
+            assert updated["type"] == "speech_to_speech.diarization.gate_updated"
+            assert updated["gap_db"] == 80.0
+            worker.set_gate_gap_db.assert_called_once_with(100.0)
+
+            text_output_queue.put(
+                TranscriptionCompletedEvent(
+                    transcript="Bonjour",
+                    speaker_attribution=SpeakerAttribution(speaker_slots=(0,), speakers=("Émilie",), loudness_db=-42),
+                )
+            )
+            completed, attributed = ws.receive_json(), ws.receive_json()
+            assert completed["type"] == "conversation.item.input_audio_transcription.completed"
+            assert attributed["type"] == "speech_to_speech.speaker.attributed"
+            assert attributed["item_id"] == completed["item_id"]
+            assert attributed["transcript"] == "Bonjour"
+            assert attributed["speaker_id"] == "Émilie"
+            assert attributed["speaker_slot"] == 0
+            assert attributed["loudness_db"] == -42.0
+
     def test_selects_realtime_subprotocol_for_browser_sdk(self, setup):
         app, *_ = setup
         with TestClient(app) as client:
@@ -410,7 +453,8 @@ class TestClientEventDispatch:
         monkeypatch.setattr(router_module.WebSocketTransport, "send_events", blocked_send_events)
         with TestClient(app) as client:
             with client.websocket_connect("/v1/realtime") as ws:
-                ws.receive_json()
+                assert ws.receive_json()["type"] == "session.created"
+                send_attempts.clear()
                 conn_id = list(service._conns)[0]
                 st = service._state(conn_id)
                 request = GenerateResponseRequest(
@@ -480,7 +524,8 @@ class TestClientEventDispatch:
         monkeypatch.setattr(router_module.WebSocketTransport, "send_events", blocked_send_events)
         with TestClient(app) as client:
             with client.websocket_connect("/v1/realtime") as ws:
-                ws.receive_json()
+                assert ws.receive_json()["type"] == "session.created"
+                send_attempts.clear()
                 ws.send_json({"type": "response.create"})
                 assert created_send_started.wait(timeout=1.0)
                 conn_id = list(service._conns)[0]
