@@ -84,6 +84,46 @@ def test_concurrent_stages_share_allocation_and_keep_results_separate(broker_typ
     assert broker.leases_started == 1
 
 
+def test_completed_request_artifacts_are_cleaned_up(broker_type, tmp_path):
+    locations = []
+
+    def runner(ident):
+        directory = tmp_path / ident
+        request = requests(directory)[0]
+        locations.append((directory, request.name.split(".")[0]))
+        complete(directory, request, "done")
+        yield {"status": "ready"}
+
+    broker = broker_type(runner, tmp_path, wait_timeout=3)
+    assert list(broker.submit("tokens", {})) == [{"kind": "result", "value": "done"}]
+    directory, ident = locations[0]
+    assert not list(directory.glob(f"{ident}.*"))
+
+
+def test_cleanup_failure_preserves_result_and_continues(broker_type, tmp_path, monkeypatch, caplog):
+    def runner(ident):
+        directory = tmp_path / ident
+        complete(directory, requests(directory)[0], "hello")
+        yield {"status": "ready"}
+
+    failed = []
+    unlink = Path.unlink
+
+    def fail_once(path, *args, **kwargs):
+        if not failed:
+            failed.append(path)
+            raise PermissionError("file busy")
+        return unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_once)
+    broker = broker_type(runner, tmp_path, wait_timeout=3)
+    assert list(broker.submit("transcribe", {"audio": np.zeros(4)})) == [{"kind": "result", "value": "hello"}]
+    path = failed[0]
+    assert list(path.parent.glob(f"{path.name.split('.')[0]}.*")) == [path]
+    assert path.name in caplog.text
+    assert "file busy" in caplog.text
+
+
 def test_retired_lease_retries_only_unaccepted_command(broker_type, tmp_path):
     leases = []
 
@@ -213,6 +253,53 @@ def test_prepare_surfaces_failure_and_bounds_wait(broker_type, tmp_path):
         assert broker.leases_started == 1
     finally:
         finish.set()
+
+
+def _late_failure_path():
+    """A Path type whose first look at failure.json waits for the driver to finish, then misses it.
+
+    That is the interleaving where the worker fails between a waiter's failure check and its
+    closed/finished check.
+    """
+
+    class LatePath(type(Path())):
+        missed = False
+
+        def exists(self, *args, **kwargs):
+            if self.name == "failure.json" and not LatePath.missed:
+                LatePath.missed = True
+                deadline = time.monotonic() + 2
+                while not (self.parent / "finished").exists():
+                    assert time.monotonic() < deadline, "driver never finished"
+                    time.sleep(0.002)
+                return False
+            return super().exists(*args, **kwargs)
+
+    return LatePath
+
+
+def test_prepare_reports_a_failure_written_between_its_checks(worker_definitions, tmp_path, monkeypatch):
+    def fail(ident):
+        raise RuntimeError("warmup failed")
+        yield
+
+    monkeypatch.setitem(worker_definitions, "Path", _late_failure_path())
+    with pytest.raises(RuntimeError, match="warmup failed"):
+        worker_definitions["LeaseBroker"](fail, tmp_path).prepare()
+
+
+def test_submit_reports_a_failure_written_between_its_checks(worker_definitions, tmp_path, monkeypatch):
+    def runner(ident):
+        directory = tmp_path / ident
+        request = requests(directory)[0]
+        (directory / (request.name.split(".")[0] + ".accepted")).touch()
+        raise RuntimeError("worker crashed")
+        yield
+
+    monkeypatch.setitem(worker_definitions, "Path", _late_failure_path())
+    broker = worker_definitions["LeaseBroker"](runner, tmp_path, wait_timeout=3)
+    with pytest.raises(RuntimeError, match="worker crashed"):
+        list(broker.submit("tokens", {}))
 
 
 @pytest.mark.parametrize("accepted", [False, True])

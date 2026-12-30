@@ -101,6 +101,7 @@ It listens at `ws://127.0.0.1:8765/v1/realtime`. Connect with:
 
 - the packaged audio client: `speech-to-speech talk --url ws://127.0.0.1:8765/v1/realtime`
 - the [browser demo](./demo/README.md#quick-start-local)
+- the optional [Open WebUI local example](./demo/openwebui/README.md), for saved text/voice chat with typed context updates during a call
 - any client using the core OpenAI Realtime events; the OpenAI Agents SDK is tested over both transports (see [Realtime API](#realtime-api))
 - [LiveKit Agents](./demo/livekit/README.md), as the agent's realtime model
 
@@ -270,6 +271,7 @@ This installs the package in editable mode. With the environment activated, use 
 | TTS | OpenAI-compatible `/v1/audio/speech` endpoint | local or remote HTTP server | built-in |
 | TTS | [Fish Audio Drama-3](https://huggingface.co/fishaudio/drama-3) (`--tts drama3`) | SGLang Omni on a local or remote GPU host | built-in client |
 | TTS | [MiniMax](https://platform.minimax.io/docs/api-reference/speech-t2a-http) | hosted HTTP streaming | built-in |
+| TTS | [NVIDIA Speech NIM](./docs/nvidia-nim-tts.md) (`--tts nvidia_nim`) | local or NVIDIA-hosted NIM over HTTP | built-in client |
 
 Optional [streaming speaker diarization](./examples/streaming-diarization/README.md)
 adds speaker labels to transcribed turns. Enable it with `--diarization` after
@@ -308,6 +310,38 @@ default: a larger value resists stuttering but delays the start of each
 response, while a smaller value starts sooner but is more sensitive to jitter.
 This setting only controls the packaged Python client's speakers; browser and
 other Realtime clients manage their own playback buffers.
+
+For uneven TTS volume, set an RMS target on `serve` or `local`. Leveling is
+off until you set the target. In YAML, use the same names without `--`
+under the pipeline's `options`.
+
+| Option | Range | Default | What it controls |
+| --- | --- | --- | --- |
+| `--tts_level_target_db` | −50 to −1 dBFS | Off | Approximate speech RMS level |
+| `--tts_level_max_gain_db` | 0 to 9 dB | 9 dB | Maximum boost, including the first vowel |
+| `--tts_level_attack_ms` | 1 to 10000 ms | 100 ms | How fast gain falls when speech gets louder |
+| `--tts_level_release_ms` | 1 to 10000 ms | 100 ms | How fast gain recovers when speech gets quieter |
+
+To preserve more contrast between quiet and loud lines, reduce the maximum
+boost first. Try these options together for a gentler correction.
+
+```sh
+--tts_level_target_db -16 --tts_level_max_gain_db 3 --tts_level_attack_ms 50 --tts_level_release_ms 250
+```
+
+Each synthesized text chunk starts at unity gain. Attack and release are
+time constants for gain changes. The 250 ms RMS meter and limits on the
+rate of change can make the response slower. The leveler can turn loud
+speech down by up to 2 dB. Short or very quiet lines may stay below target.
+A quiet opening vowel can get up to 6 dB of boost sooner. A release longer
+than 100 ms reduces that initial boost. Below −38 dBFS the meter holds its
+estimate. Gain returns toward unity in gaps. Breaths or background hum
+can still register as speech.
+
+A separate limiter estimates peaks between samples within each available
+block and caps 16 kHz sample peaks at −1 dBFS. Its timing stays fixed.
+It never waits for a future block. Peaks after resampling or encoding can
+differ.
 
 By default, user speech interrupts the assistant: the server cancels the
 response and the packaged client drops the audio it has queued. Pass
@@ -501,7 +535,7 @@ Works with any provider or server that implements the OpenAI Responses API. Poin
 # OpenAI
 speech-to-speech local \
     --llm_backend responses-api \
-    --model_name "gpt-4o-mini" \
+    --model_name "gpt-6-luna" \
     --responses_api_api_key "$OPENAI_API_KEY" \
     --responses_api_stream \
     --enable_live_transcription
@@ -850,7 +884,10 @@ YAML configuration, set it under `runtime` as `torch_num_threads`. See the
 See [VADHandlerArguments](./src/speech_to_speech/arguments_classes/vad_arguments.py). Notable options:
 
 - `--thresh`: threshold value to trigger voice activity detection.
-- `--min_speech_ms`: minimum duration of detected voice activity to be considered speech.
+- `--min_speech_ms`: minimum duration of detected voice activity to be considered speech (default 384 ms).
+- `--barge_in_ms`: optional override for `--min_speech_ms` while the assistant is speaking (including buffered playback) to interrupt it; `0` (default) keeps `--min_speech_ms`.
+- `--barge_in_min_confident_speech_ms`: optional override for `--min_confident_speech_ms` while the assistant is speaking (including buffered playback); requires `--min_confident_speech_ms > 0`; `0` (default) keeps `--min_confident_speech_ms`.
+- `--min_interruption_words`: with speech during assistant playback, how many transcribed words make it a real interruption. Below that, the reply carries on after the noise instead of being lost (`1`: turns with no words, such as a cough; higher: also shorter utterances, in any language). `0` (default) disables it. `--false_interruption_timeout_ms` (default 2000 ms) is how long the transcript may take after that speech stops; past it the interruption stands. Both can be set per session in `session.update` under `audio.input.turn_detection`. See [False-interruption recovery](./src/speech_to_speech/api/openai_realtime/README.md#false-interruption-recovery---min_interruption_words).
 - `--min_speech_continuation_ms`: sustain-bar hysteresis threshold for speech that continues a reopenable soft-ended, uncommitted turn within the reopen window. The default and recommended pairing is `--min_speech_ms 384 --min_speech_continuation_ms 192`.
 - `--min_silence_ms`: minimum length of silence intervals for segmenting speech. Default is 64 ms.
 - `--short_segment_merge_ms`: optional merge window for stitching adjacent VAD segments that are each shorter than `--min_speech_ms`.
@@ -931,7 +968,14 @@ per-category answer accuracy, audio latency, and protocol failures in JSON repor
 local GPU runs or Hugging Face Jobs;
 `scripts/prepare_eval_space.py` optionally builds the image in a private HF Space.
 Start with four questions, then compare reports across revisions. See
-[Big Bench Audio system tests](docs/vibe-checks.md).
+[Big Bench Audio system tests](docs/vibe-checks.md#big-bench-audio).
+
+## Tool-use conversation tests
+
+Run scripted tool-use conversations as text through a running server and count right calls,
+replies that promise a call without making it, speech before calls, and long-running results.
+A stand-in for the speech services makes it a quick check of any LLM backend. See
+[Tool-use conversations](docs/vibe-checks.md#tool-use-conversations).
 
 ## Contributing
 

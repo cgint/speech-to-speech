@@ -72,7 +72,10 @@ def _tokens(messages, gen_kwargs, deadline=None, abandoned_path=None):
             return False
 
     prompt = llm_tokenizer.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+        messages,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=gen_kwargs.get("enable_thinking", False),
     )
     inputs = llm_tokenizer(prompt, return_tensors="pt").to("cuda")
     streamer = TextIteratorStreamer(llm_tokenizer, skip_prompt=True, skip_special_tokens=True, timeout=0.2)
@@ -324,15 +327,34 @@ class LeaseBroker:
             (directory / "closed").touch()
             (directory / "finished").touch()
 
+    @staticmethod
+    def _cleanup_request(directory, ident):
+        for path in directory.glob(f"{ident}.*"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Could not remove completed ZeroGPU request file %s: %s", path, exc)
+
+    @staticmethod
+    def _raise_failure(directory):
+        """Raise the allocation's recorded error, if it has one.
+
+        The driver writes ``failure.json`` before ``closed`` and ``finished``. A waiter that
+        sees one of those markers checks again here, because the failure may have been
+        written after its last look.
+        """
+        failure = directory / "failure.json"
+        if failure.exists():
+            raise RuntimeError(json.loads(failure.read_text())["error"])
+
     def prepare(self):
         """Wait for actual model inference warmup in the shared allocation."""
         directory = self._ensure_lease()
         started = time.monotonic()
         while True:
-            failure = directory / "failure.json"
-            if failure.exists():
-                raise RuntimeError(json.loads(failure.read_text())["error"])
+            self._raise_failure(directory)
             if (directory / "closed").exists():
+                self._raise_failure(directory)
                 raise RuntimeError("GPU allocation ended before models were ready")
             ready = directory / "ready.json"
             if ready.exists():
@@ -377,6 +399,7 @@ class LeaseBroker:
                                 raise RuntimeError(event["value"])
                             if event["kind"] == "end":
                                 completed = True
+                                self._cleanup_request(directory, ident)
                                 log.info(
                                     "lease %s command %s %s host_complete %.4fs",
                                     directory.name,
@@ -390,16 +413,16 @@ class LeaseBroker:
                             if cancelled is not None and cancelled():
                                 return
                             yield event
-                    failure = directory / "failure.json"
-                    if failure.exists():
-                        raise RuntimeError(json.loads(failure.read_text())["error"])
+                    self._raise_failure(directory)
                     if (directory / "closed").exists() and not (directory / (ident + ".accepted")).exists():
+                        self._raise_failure(directory)
                         break  # Worker retired without starting this operation.
                     if (directory / "finished").exists():
                         # Events may have been written between the read above
                         # and the final marker. Read them before declaring loss.
                         if events.exists() and events.stat().st_size > cursor:
                             continue
+                        self._raise_failure(directory)
                         raise RuntimeError("GPU worker ended before completing an accepted operation")
                     if time.monotonic() - started > self.wait_timeout:
                         raise TimeoutError("Timed out waiting for shared ZeroGPU allocation")
