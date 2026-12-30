@@ -38,6 +38,11 @@ _MODULE_PIPELINE = {
     "diarization_dtype",
     "diarization_streaming_mode",
     "diarization_threshold",
+    "diarization_prime",
+    "diarization_prime_dir",
+    "diarization_loudness_gate",
+    "diarization_gate_gap_db",
+    "diarization_neighbour_max_gap_s",
     "detect_llm_output_language",
     "device",
     "mac_optimal_settings",
@@ -52,6 +57,7 @@ _MODULE_PIPELINE = {
     "stv_device",
 }
 _PATH_FIELDS = {
+    "diarization_prime_dir",
     "vad_firered_model_dir",
     "smart_turn_model_path",
     "irodori_ref_audio",
@@ -149,16 +155,16 @@ def load_config(path: str | Path) -> ConfigDocument:
 
 
 def _metadata() -> tuple[Any, Any, Any, dict[str, Any]]:
-    from speech_to_speech.arguments_classes.module_arguments import ModuleArguments
+    from speech_to_speech.arguments_classes.module_arguments import STT_CHOICES, ModuleArguments
     from speech_to_speech.arguments_classes.realtime_server_arguments import RealtimeServerArguments
     from speech_to_speech.arguments_classes.vad_arguments import VADHandlerArguments
-    from speech_to_speech.backend_registry import LLM_BACKENDS, STT_BACKENDS, TTS_BACKENDS
+    from speech_to_speech.backend_registry import LLM_BACKENDS, TTS_BACKENDS
 
     return (
         ModuleArguments,
         RealtimeServerArguments,
         VADHandlerArguments,
-        {"stt": STT_BACKENDS, "llm": LLM_BACKENDS, "tts": TTS_BACKENDS},
+        {"stt": STT_CHOICES, "llm": LLM_BACKENDS, "tts": TTS_BACKENDS},
     )
 
 
@@ -279,6 +285,27 @@ def _value(
     return deepcopy(value)
 
 
+def _resolve_config_path(document: ConfigDocument, value: str, location: tuple[str | int, ...]) -> str:
+    try:
+        candidate: Path | None = _expand_home(Path(value))
+    except RuntimeError:
+        candidate = None
+    if candidate is None:
+        _error(document, location, "Cannot expand the home directory; provide an absolute path.")
+    return str(candidate if candidate.is_absolute() else document.path.parent / candidate)
+
+
+def _resolve_prime_specs(document: ConfigDocument, value: str, location: tuple[str | int, ...]) -> str:
+    specs = []
+    for entry in value.split(","):
+        spec = entry.strip()
+        name, separator, clip_path = spec.partition("=")
+        if separator and name.strip() and clip_path.strip():
+            spec = f"{name}={_resolve_config_path(document, clip_path, location)}"
+        specs.append(spec)
+    return ",".join(specs)
+
+
 def _settings(
     document: ConfigDocument,
     supplied: Any,
@@ -311,6 +338,8 @@ def _settings(
             value = supplied[name]
             if config_type.__name__ == "VADHandlerArguments" and name == "max_speech_ms" and value is None:
                 value = float("inf")
+            elif name == "diarization_prime" and isinstance(value, list):
+                value = _value(document, value, list[str], location, environ)
             else:
                 value = _value(document, value, hints[name], location, environ)
             if not _is_env(value) and "choices" in definition.metadata and value not in definition.metadata["choices"]:
@@ -323,15 +352,14 @@ def _settings(
                 and get_origin(hints[name]) is not dict
             )
             sources[location] = "environment" if reference else "file" if explicit else "default"
-        if environ is not None and name in _PATH_FIELDS and value:
-            expansion_failure = False
-            try:
-                candidate = _expand_home(Path(value))
-            except RuntimeError:
-                expansion_failure = True
-            if expansion_failure:
-                _error(document, location, "Cannot expand the home directory; provide an absolute path.")
-            value = str(candidate if candidate.is_absolute() else document.path.parent / candidate)
+        if environ is not None and value:
+            if name in _PATH_FIELDS:
+                value = _resolve_config_path(document, value, location)
+            elif name == "diarization_prime":
+                if isinstance(value, list):
+                    value = [_resolve_prime_specs(document, entry, (*location, i)) for i, entry in enumerate(value)]
+                else:
+                    value = _resolve_prime_specs(document, value, location)
         result[name] = value
     return result
 

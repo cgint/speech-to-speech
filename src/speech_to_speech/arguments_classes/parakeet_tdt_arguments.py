@@ -1,7 +1,12 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from speech_to_speech.arguments_classes._fields import option
+
+PARAKEET_ULTRA_MLX_MODEL = "selcukkubur/parakeet-ultra-mlx"
+PARAKEET_V3_MLX_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
+
+_MODEL_HELP = "Parakeet model identifier. On Apple Silicon, 'ultra' and 'v3' select the corresponding MLX checkpoints."
 
 
 @dataclass
@@ -16,7 +21,7 @@ class ParakeetTDTSTTHandlerArguments:
 
     parakeet_tdt_model_name: Optional[str] = option(
         None,
-        "The Parakeet TDT model to use. Defaults to 'mlx-community/parakeet-tdt-0.6b-v3' "
+        f"{_MODEL_HELP} Defaults to '{PARAKEET_V3_MLX_MODEL}' "
         "for MPS or 'nvidia/parakeet-tdt-0.6b-v3' for CUDA/CPU.",
     )
     parakeet_tdt_device: str = option(
@@ -29,4 +34,12 @@ class ParakeetTDTSTTHandlerArguments:
         "Accepted for compatibility with existing commands. Parakeet decoders always select the language "
         "automatically; this value does not constrain transcription or replace detected language metadata. "
         "Use 'auto' or leave unset for automatic language detection.",
+    )
+
+
+@dataclass
+class ParakeetUltraSTTHandlerArguments(ParakeetTDTSTTHandlerArguments):
+    parakeet_tdt_model_name: str = field(
+        default=PARAKEET_ULTRA_MLX_MODEL,
+        metadata={"help": f"{_MODEL_HELP} Defaults to '{PARAKEET_ULTRA_MLX_MODEL}'."},
     )

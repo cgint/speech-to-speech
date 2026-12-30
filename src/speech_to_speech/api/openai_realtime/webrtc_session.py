@@ -314,18 +314,17 @@ class WebRTCSession(SessionTransport):
                 logger.warning(f"[WebRTC] Ignoring unexpected data channel: {dc.label}")
                 return
             self._dc = dc
-            self._spawn(self._consume_dc_messages())
             logger.info(f"[WebRTC] Data channel '{DATA_CHANNEL_LABEL}' received")
 
             # aiortc may deliver the channel already open, in which case the
             # "open" event never fires.
             if dc.readyState == "open":
-                self._spawn(self._on_open())
+                self._spawn(self._run_data_channel())
             else:
 
                 @dc.on("open")
                 def on_dc_open() -> None:
-                    self._spawn(self._on_open())
+                    self._spawn(self._run_data_channel())
 
             @dc.on("message")
             def on_message(msg) -> None:
@@ -528,7 +527,9 @@ class WebRTCSession(SessionTransport):
             )
             await self.close()
 
-    async def _consume_dc_messages(self) -> None:
+    async def _run_data_channel(self) -> None:
+        # Send startup events before handling messages already queued by the peer.
+        await self._on_open()
         while not self._closed:
             msg = await self._dc_messages.get()
             try:

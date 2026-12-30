@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from importlib import import_module
 from queue import Queue
 from threading import Event
@@ -41,6 +41,7 @@ from speech_to_speech.arguments_classes.orukeet_stt_arguments import OrukeetSTTH
 from speech_to_speech.arguments_classes.paraformer_stt_arguments import ParaformerSTTHandlerArguments
 from speech_to_speech.arguments_classes.parakeet_tdt_arguments import (
     ParakeetTDTSTTHandlerArguments,
+    ParakeetUltraSTTHandlerArguments,
 )
 from speech_to_speech.arguments_classes.parakeet_unified_stt_arguments import (
     ParakeetUnifiedSTTHandlerArguments,
@@ -366,6 +367,15 @@ def _tts(
     )
 
 
+_PARAKEET_TDT = _batch_stt(
+    "parakeet-tdt",
+    ParakeetTDTSTTHandlerArguments,
+    "parakeet_tdt_handler.ParakeetTDTSTTHandler",
+    config_prefix="parakeet_tdt",
+    live_transcription=True,
+)
+
+
 STT_BACKENDS = build_backend_registry(
     "stt",
     [
@@ -404,13 +414,8 @@ STT_BACKENDS = build_backend_registry(
             config_prefix="faster_whisper_stt",
             required_extra="faster-whisper",
         ),
-        _batch_stt(
-            "parakeet-tdt",
-            ParakeetTDTSTTHandlerArguments,
-            "parakeet_tdt_handler.ParakeetTDTSTTHandler",
-            config_prefix="parakeet_tdt",
-            live_transcription=True,
-        ),
+        _PARAKEET_TDT,
+        replace(_PARAKEET_TDT, name="parakeet-ultra", config_type=ParakeetUltraSTTHandlerArguments),
         _batch_stt(
             "parakeet-unified",
             ParakeetUnifiedSTTHandlerArguments,

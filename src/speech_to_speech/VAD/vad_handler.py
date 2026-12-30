@@ -443,11 +443,17 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
             self._diarization_streaming = True
         worker.append_audio(audio, self._total_samples - len(audio))
 
-    def _speaker_pending(self, segment_samples: int) -> PendingSpeakerAttribution | None:
+    def _speaker_pending(
+        self, segment_samples: int, *, audio: np.ndarray | None = None
+    ) -> PendingSpeakerAttribution | None:
         worker = getattr(self, "diarization_worker", None)
         if worker is None:
             return None
-        current = worker.finalize(max(0, self._total_samples - segment_samples), self._total_samples)
+        start_sample = max(0, self._total_samples - segment_samples)
+        if audio is not None and worker.level_gate is not None:
+            current = worker.finalize(start_sample, self._total_samples, audio=audio)
+        else:
+            current = worker.finalize(start_sample, self._total_samples)
         self._diarization_streaming = False
         prefix = getattr(self, "_speculative_speaker_prefix", None)
         offset = (
@@ -982,10 +988,10 @@ class VADHandler(BaseHandler[VADIn, VADOut]):
                         tracker.smart_turn_grace_s = reopen_grace_ms / 1000.0
                         tracker.smart_turn_processing_delay_s = processing_delay_ms / 1000.0
                         tracker.smart_turn_wait_s = 0.0
+                speaker_pending = self._speaker_pending(len(array), audio=array)
                 if self.audio_enhancement:
                     array = self._apply_audio_enhancement(array)
                 output_array = self._combined_turn_audio(array)
-                speaker_pending = self._speaker_pending(len(array))
                 combined_duration_s = len(output_array) / self.sample_rate
                 if self.text_output_queue:
                     self.text_output_queue.put(

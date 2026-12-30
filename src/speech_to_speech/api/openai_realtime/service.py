@@ -2,7 +2,7 @@ import logging
 from collections.abc import Mapping
 from queue import Queue
 from threading import Event as ThreadingEvent
-from typing import Any, Callable, Literal, Optional, TypeVar, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, TypeVar, Union, cast
 
 from openai.types.realtime import (
     ConversationItem,
@@ -52,6 +52,13 @@ from openai.types.realtime.realtime_response_create_params import RealtimeRespon
 from openai.types.realtime.realtime_server_event import ConversationItemRetrieved
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from speech_to_speech.api.openai_realtime.diarization_events import (
+    DiarizationGateUpdatedEvent,
+    DiarizationGateUpdateEvent,
+    DiarizationPrimedEvent,
+    PrimedSpeakerInfo,
+    SpeakerAttributedEvent,
+)
 from speech_to_speech.api.openai_realtime.false_interruption import RetainedAudio, SuspendedReply
 from speech_to_speech.api.openai_realtime.handlers import (
     AudioHandler,
@@ -61,6 +68,7 @@ from speech_to_speech.api.openai_realtime.handlers import (
     ResponseHandler,
     SessionHandler,
 )
+from speech_to_speech.api.openai_realtime.handlers.conversation import AttributedTranscriptionCompletedEvent
 from speech_to_speech.api.openai_realtime.input_state import (
     InputItemState,
     PendingInputTerminal,
@@ -127,6 +135,7 @@ _ResponseStatus = Literal["completed", "cancelled", "failed", "incomplete", "in_
 _StatusReason = Literal["turn_detected", "client_cancelled", "max_output_tokens", "content_filter"]
 
 _EVENT_TYPE_TO_MODEL: dict[str, type[BaseModel]] = {
+    "speech_to_speech.diarization.gate_update": DiarizationGateUpdateEvent,
     "input_audio_buffer.append": InputAudioBufferAppendEvent,
     "input_audio_buffer.commit": InputAudioBufferCommitEvent,
     "output_audio_buffer.clear": OutputAudioBufferClearEvent,
@@ -140,6 +149,7 @@ _EVENT_TYPE_TO_MODEL: dict[str, type[BaseModel]] = {
 }
 
 ClientEvent = Union[
+    DiarizationGateUpdateEvent,
     InputAudioBufferAppendEvent,
     InputAudioBufferCommitEvent,
     OutputAudioBufferClearEvent,
@@ -153,6 +163,9 @@ ClientEvent = Union[
 ]
 
 ServerEvent = Union[
+    DiarizationGateUpdatedEvent,
+    DiarizationPrimedEvent,
+    SpeakerAttributedEvent,
     SpeechToSpeechReasoningDeltaEvent,
     SpeechToSpeechVisemesEvent,
     SessionCreatedEvent,
@@ -182,6 +195,19 @@ ServerEvent = Union[
     ResponseTextDeltaEvent,
     ResponseTextDoneEvent,
 ]
+
+
+if TYPE_CHECKING:
+    from speech_to_speech.diarization.worker import DiarizationWorker
+
+
+class _SpeakerAudioHandler(AudioHandler):
+    def _publish_input_terminal(self, conn_id: str, item_id: str, pending: PendingInputTerminal) -> list[ServerEvent]:
+        transcription = pending.transcription
+        events = super()._publish_input_terminal(conn_id, item_id, pending)
+        if isinstance(transcription, AttributedTranscriptionCompletedEvent):
+            events.append(transcription.speaker_event)
+        return events
 
 
 _UsageMetricsT = TypeVar("_UsageMetricsT", bound="UsageMetrics")
@@ -280,13 +306,13 @@ class ConnState(BaseModel):
     last_item_id: Optional[str] = None
     acknowledged_item_ids: list[str] = Field(default_factory=list)
     deleted_input_turn_ids: dict[str, None] = Field(default_factory=dict)
-    # Final transcript sent to the client for each published speech item. The
-    # chat may hold different text (speaker annotations) or nothing (empty
-    # transcripts), so conversation.item.retrieve answers from here.
+    # The chat may hold speaker annotations, so keep the exact wire transcript.
     published_input_transcripts: dict[str, str] = Field(default_factory=dict)
     # Speech items of turns dismissed as false interruptions. Like an empty
     # transcript they never enter the chat, but the client was sent them.
     dismissed_input_item_ids: set[str] = Field(default_factory=set)
+    # Background speech and empty transcripts have no chat item.
+    protocol_only_input_transcripts: dict[str, str] = Field(default_factory=dict)
     # Delivered assistant messages that were audio. The chat holds their text,
     # so retrieval restores the output_audio shape the client saw.
     audio_output_item_ids: dict[str, None] = Field(default_factory=dict)
@@ -447,11 +473,12 @@ class RealtimeService:
         self.stt_auto_reset_supported: bool = True
         # True replaces a session language the STT model does not cover with "auto" instead of refusing it.
         self.stt_unsupported_language_auto: bool = False
+        self.diarization_worker: DiarizationWorker | None = None
         self._conns: dict[str, ConnState] = {}
         self.total_usage = GlobalUsageMetrics()
 
         self.history = HistoryHandler(self)
-        self.audio = AudioHandler(self)
+        self.audio = _SpeakerAudioHandler(self)
         self.session = SessionHandler(self)
         self.response = ResponseHandler(self)
         self.conversation = ConversationHandler(self)
@@ -626,6 +653,31 @@ class RealtimeService:
 
     def build_session_created(self, conn_id: str) -> SessionCreatedEvent:
         return self.session.build_session_created(conn_id)
+
+    def build_initial_events(self, conn_id: str) -> list[ServerEvent]:
+        events: list[ServerEvent] = [self.build_session_created(conn_id)]
+        worker = self.diarization_worker
+        speakers = getattr(worker.diarizer, "primed_speakers", {}) if worker is not None else {}
+        if speakers:
+            events.append(
+                DiarizationPrimedEvent(
+                    event_id=self._next_event_id(),
+                    speakers=[PrimedSpeakerInfo(slot=slot, name=name) for slot, name in sorted(speakers.items())],
+                )
+            )
+        return events
+
+    def handle_diarization_gate_update(
+        self, event: DiarizationGateUpdateEvent
+    ) -> DiarizationGateUpdatedEvent | RealtimeErrorEvent:
+        worker = self.diarization_worker
+        applied = worker.set_gate_gap_db(event.gap_db) if worker is not None else None
+        if applied is None:
+            error = self.make_error("Diarization loudness gating is disabled.", "invalid_request_error")
+            error.error.code = "diarization_gate_disabled"
+            error.error.event_id = event.event_id
+            return error
+        return DiarizationGateUpdatedEvent(event_id=self._next_event_id(), gap_db=applied)
 
     def build_session_updated(self, conn_id: str) -> SessionUpdatedEvent:
         return self.session.build_session_updated(conn_id)
@@ -948,10 +1000,12 @@ class RealtimeService:
         if not completed_events:
             self.turn_latency_store.discard_pending_turn(event.turn_id, event.turn_revision)
             return []
-        input_duration_s = cast(UsageTranscriptTextUsageDuration, completed_events[0].usage).seconds
-        self.response.discard_tool_followup_prefetch(conn_id)
-        st.generation_done_tool_calls.clear()
-        st.completed_tool_response_keys.clear()
+        completed = completed_events[0]
+        attribution = getattr(event, "speaker", None) or event.speaker_attribution
+        is_background = getattr(attribution, "is_background", False)
+        if attribution is not None:
+            completed = self.conversation.attach_speaker_event(completed, attribution)
+        input_duration_s = cast(UsageTranscriptTextUsageDuration, completed.usage).seconds
         accounting = self._input_turn_accounting(conn_id, event.turn_id)
         if accounting is not None:
             st.response_usage.audio_duration_s -= accounting.audio_duration_s
@@ -968,19 +1022,23 @@ class RealtimeService:
             and event.turn_id is not None
             and st.suspended.turn_id == event.turn_id
         )
-        transcript = "" if dismissed else event.transcript
         # A reopened turn keeps its item, so a later revision can undo this.
         if dismissed:
-            st.dismissed_input_item_ids.add(completed_events[0].item_id)
+            st.dismissed_input_item_ids.add(completed.item_id)
         else:
-            st.dismissed_input_item_ids.discard(completed_events[0].item_id)
-        if transcript and event.speaker_attribution is not None:
-            transcript = event.speaker_attribution.for_llm(transcript)
+            st.dismissed_input_item_ids.discard(completed.item_id)
         user_item_id = accounting.user_item_id if accounting is not None else None
-        user_message = make_user_message(transcript)
-        if protocol_item_id is not None:
-            user_message.id = protocol_item_id
+        if not is_background or user_item_id is not None:
+            self.response.discard_tool_followup_prefetch(conn_id)
+            st.generation_done_tool_calls.clear()
+            st.completed_tool_response_keys.clear()
+        transcript = "" if (dismissed or is_background) else event.transcript
+        if transcript and attribution is not None:
+            transcript = attribution.for_llm(transcript)
         if transcript:
+            user_message = make_user_message(transcript)
+            if protocol_item_id is not None:
+                user_message.id = protocol_item_id
             if accounting is not None and user_item_id:
                 replaced = cfg.chat.replace_user_message_text(user_item_id, transcript)
                 if not replaced:
@@ -1025,10 +1083,10 @@ class RealtimeService:
         # before then is replaced in the chat and discarded here.
         self.audio.hold_input_terminal(
             conn_id,
-            completed_events[0].item_id,
+            completed.item_id,
             event.turn_id,
             event.turn_revision,
-            terminal=completed_events[0],
+            terminal=completed,
         )
         return self.audio.resolve_input_terminals(conn_id)
 

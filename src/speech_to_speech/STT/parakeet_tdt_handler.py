@@ -20,6 +20,7 @@ from typing import Any, Iterator, Optional
 import numpy as np
 from rich.text import Text
 
+from speech_to_speech.arguments_classes.parakeet_tdt_arguments import PARAKEET_ULTRA_MLX_MODEL, PARAKEET_V3_MLX_MODEL
 from speech_to_speech.pipeline.console import console
 from speech_to_speech.pipeline.handler_types import STTIn, STTOut
 from speech_to_speech.pipeline.language_detection import (
@@ -38,6 +39,11 @@ logger = logging.getLogger(__name__)
 
 # Parakeet TDT v3 supports 25 European languages
 SUPPORTED_LANGUAGES = list(PARAKEET_TDT_LANGUAGES)
+_MLX_MODEL_ALIASES = {
+    "ultra": PARAKEET_ULTRA_MLX_MODEL,
+    "parakeet-ultra": PARAKEET_ULTRA_MLX_MODEL,
+    "v3": PARAKEET_V3_MLX_MODEL,
+}
 
 
 class ParakeetTDTSTTHandler(BaseSTTHandler):
@@ -86,12 +92,12 @@ class ParakeetTDTSTTHandler(BaseSTTHandler):
         else:
             self.device = resolve_device(device, ("cuda", "npu", "mps", "cpu"), "Parakeet TDT")
 
-        # Set default model based on device
-        if model_name is None:
-            if self.device == "mps":
-                model_name = "mlx-community/parakeet-tdt-0.6b-v3"
-            else:
-                model_name = "nvidia/parakeet-tdt-0.6b-v3"
+        if self.device == "mps":
+            model_name = _MLX_MODEL_ALIASES.get(model_name, model_name) if model_name else PARAKEET_V3_MLX_MODEL
+        else:
+            if model_name in ("ultra", "parakeet-ultra", PARAKEET_ULTRA_MLX_MODEL):
+                raise ValueError("Parakeet Ultra requires MLX on Apple Silicon (device 'mps').")
+            model_name = model_name or "nvidia/parakeet-tdt-0.6b-v3"
 
         self.model_name = model_name
 

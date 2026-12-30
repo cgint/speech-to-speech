@@ -22,6 +22,7 @@ from openai.types.realtime import (
     SessionUpdateEvent,
 )
 
+from speech_to_speech.api.openai_realtime.diarization_events import DiarizationGateUpdateEvent
 from speech_to_speech.api.openai_realtime.llm_proxy import LLMProxyConfig, mount_llm_proxy
 from speech_to_speech.api.openai_realtime.pipeline_unit import PipelineUnit, SessionState
 from speech_to_speech.api.openai_realtime.service import (
@@ -620,6 +621,9 @@ async def _dispatch_client_event(
                 _drop_suspended_reply(unit, session_id, "recovery disabled")
             await send_correlated([service.build_session_updated(session_id)])
 
+    elif isinstance(event, DiarizationGateUpdateEvent):
+        await transport.send_events([service.handle_diarization_gate_update(event)])
+
     elif isinstance(event, ConversationItemCreateEvent):
         _drop_suspended_reply(unit, session_id, "conversation.item.create")
         events = service.handle_conversation_item_create(session_id, event)
@@ -820,7 +824,7 @@ def create_app(
             # previous session that survived SESSION_END propagation doesn't leak.
             _clean_unit(unit)
 
-            await send_ws_event(ws, unit.service.build_session_created(session_id))
+            await transport.send_events(unit.service.build_initial_events(session_id))
 
             # One receive stays pending across polls of stop_event. Cancelling it
             # on every poll timeout (asyncio.wait_for) can drop a client event:
@@ -1006,8 +1010,8 @@ def create_app(
 
         async def _on_open() -> None:
             assert session is not None  # callbacks only fire after setup()
-            await session.send_events([unit.service.build_session_created(session_id)])
-            logger.info(f"WebRTC session.created sent (session {session_id})")
+            await session.send_events(unit.service.build_initial_events(session_id))
+            logger.info(f"WebRTC startup events sent (session {session_id})")
 
         # Any failure between the claim above and a successful negotiate()
         # must release the unit, or it stays occupied forever with no peer
