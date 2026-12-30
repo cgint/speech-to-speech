@@ -95,7 +95,7 @@ def live_ws_url() -> Iterator[str]:
         yield _normalize_ws_url(override)
         return
 
-    backend_url = os.environ.get("OMNI_BACKEND_URL", server.DEFAULT_OMNI_BACKEND_URL).strip()
+    backend_url = server.resolve_backend_url()
     if not backend_url:
         pytest.fail("OMNI_BACKEND_URL is empty and OMNI_LIVE_URL is unset")
 

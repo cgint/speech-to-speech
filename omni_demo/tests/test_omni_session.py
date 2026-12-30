@@ -192,6 +192,7 @@ def _assert_response_lifecycle(events: list[dict], *, expected_status: str) -> N
 
 
 def test_health_and_config_routes(monkeypatch):
+    monkeypatch.delenv("OMNI_BACKEND", raising=False)
     monkeypatch.delenv("OMNI_BACKEND_URL", raising=False)
     monkeypatch.delenv("SERPER_API_KEY", raising=False)
     with TestClient(server.create_app()) as client:
