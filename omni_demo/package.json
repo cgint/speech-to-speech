@@ -1,0 +1,16 @@
+{
+  "name": "omni-demo",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/browser.test.mjs",
+    "compare": "node tests/comparison.mjs"
+  },
+  "dependencies": {
+    "@ricky0123/vad-web": "0.0.31",
+    "onnxruntime-web": "1.22.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.62.1"
+  }
+}

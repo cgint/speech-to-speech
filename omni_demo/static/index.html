@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>MiniCPM-o 5.5 — Standalone Omni</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%2322d3ee'/%3E%3Cstop offset='100%25' stop-color='%238b7dff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='%230a0b10'/%3E%3Ccircle cx='16' cy='16' r='8' fill='url(%23g)'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div id="app" class="omni-app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <div>
+            <h1 class="brand-title">MiniCPM-o 5.5 — Standalone Omni</h1>
+            <p class="brand-sub">Full-duplex 24 kHz audio &amp; native 1 fps video over WebSocket</p>
+          </div>
+        </div>
+        <div class="topbar-status">
+          <span id="status-badge" class="status-pill state-idle" role="status" aria-live="polite">Idle</span>
+        </div>
+      </header>
+
+      <div id="config-banner" class="config-banner" role="alert" hidden></div>
+
+      <main class="layout">
+        <section class="left-column" aria-label="Call controls, settings, and transcript">
+          <section class="card call-card">
+            <div class="call-stage">
+              <div class="orb-column">
+                <button
+                  id="call-btn"
+                  class="orb-btn state-idle"
+                  type="button"
+                  aria-label="Start call"
+                  aria-pressed="false"
+                >
+                  <span class="orb-ring" aria-hidden="true"></span>
+                  <span class="orb-core">
+                    <span id="orb-state-text" class="orb-state-text">Start</span>
+                  </span>
+                </button>
+                <div class="call-actions">
+                  <button id="call-action-btn" class="btn primary" type="button">Start Call</button>
+                  <button id="mute-btn" class="btn secondary" type="button" disabled aria-pressed="false">Mute</button>
+                  <button id="interrupt-btn" class="btn secondary interrupt" type="button" disabled>Interrupt</button>
+                </div>
+                <p id="status-detail" class="status-detail">Tap Start Call to begin</p>
+                <div class="mic-meter" aria-label="Microphone level">
+                  <div id="mic-level-fill" class="mic-meter-fill"></div>
+                </div>
+              </div>
+
+              <div id="cam-preview" class="cam-preview" hidden>
+                <video id="cam-video" class="cam-video" autoplay playsinline muted></video>
+                <span id="cam-badge" class="cam-badge">Camera ready</span>
+              </div>
+            </div>
+          </section>
+
+          <section class="card controls-card" aria-label="Settings and Telemetry">
+            <h2 class="card-title">Controls &amp; Telemetry</h2>
+
+            <div class="control-grid">
+              <div class="toggle-row">
+                <div class="toggle-meta">
+                  <label for="camera-toggle" class="toggle-label">Live 1fps Video</label>
+                  <small id="camera-hint" class="field-hint">
+                    Fixed per call. Turning Camera OFF or revoking permission mid-call ends the video call immediately.
+                  </small>
+                </div>
+                <label class="switch">
+                  <input id="camera-toggle" type="checkbox" role="switch" />
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+
+              <div class="toggle-row">
+                <div class="toggle-meta">
+                  <label for="web-search-toggle" class="toggle-label">Web Search</label>
+                  <small id="search-hint" class="field-hint">Checking server config…</small>
+                </div>
+                <label class="switch">
+                  <input id="web-search-toggle" type="checkbox" role="switch" checked />
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+
+              <div class="toggle-row">
+                <div class="toggle-meta">
+                  <label for="local-vad-toggle" class="toggle-label">Local VAD</label>
+                  <small id="vad-status" class="field-hint">Local speech-end detection &amp; barge-in ducking</small>
+                </div>
+                <label class="switch">
+                  <input id="local-vad-toggle" type="checkbox" role="switch" checked />
+                  <span class="switch-track" aria-hidden="true"></span>
+                </label>
+              </div>
+            </div>
+
+            <label class="field">
+              <span class="field-label">System Instructions</span>
+              <textarea
+                id="instructions-input"
+                rows="3"
+                placeholder="You are a helpful, concise voice and vision assistant."
+              >You are a helpful, concise voice and vision assistant.</textarea>
+              <small id="instructions-hint" class="field-hint">Sent at session start (changes apply on next call).</small>
+            </label>
+
+            <div class="telemetry-grid">
+              <div class="telemetry-box">
+                <span class="telemetry-label">Speech-End → Audible Playback</span>
+                <output id="latency-readout" class="telemetry-value">—</output>
+              </div>
+              <div class="telemetry-box">
+                <span class="telemetry-label">Unit Metrics (<code>response.unit.metrics</code>)</span>
+                <output id="metrics-readout" class="telemetry-value mono">—</output>
+              </div>
+            </div>
+          </section>
+
+          <section id="transcript-panel" class="card transcript-card" aria-label="Live Transcript">
+            <header class="card-header">
+              <h2 class="card-title">Live Transcript</h2>
+              <button id="clear-transcript-btn" class="workspace-chip" type="button">Clear</button>
+            </header>
+            <div id="transcript-list" class="transcript-list" aria-live="polite">
+              <p class="workspace-empty">Transcript and tool activity appear here during a call.</p>
+            </div>
+          </section>
+        </section>
+
+        <section class="right-column card canvas-card-shell" aria-label="Shared Canvas">
+          <header class="card-header">
+            <h2 class="card-title">Canvas</h2>
+          </header>
+          <div id="canvas-panel" class="canvas-mount"></div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="main.js"></script>
+  </body>
+</html>

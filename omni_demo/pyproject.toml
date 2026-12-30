@@ -1,0 +1,41 @@
+[project]
+name = "omni-demo"
+version = "0.1.0"
+description = "Standalone MiniCPM-o full-duplex Omni demo server"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "websockets>=12.0",
+    "httpx>=0.27.0",
+    "numpy>=1.26.0",
+    "scipy>=1.10.0",
+    "soxr>=0.3.2",
+    "pillow>=10.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+    "pillow>=10.0.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "live: tests against a live Omni server via OMNI_LIVE_URL",
+]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
