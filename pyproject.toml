@@ -149,6 +149,8 @@ dev = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+testpaths = ["tests"]
+norecursedirs = ["omni_demo", ".*"]
 
 [tool.uv]
 required-version = ">=0.13.4"
