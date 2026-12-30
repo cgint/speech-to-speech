@@ -27,7 +27,12 @@ uv sync --directory omni_demo
 npm ci --prefix omni_demo
 
 # Start the standalone Omni server on :7861
-export OMNI_BACKEND_URL=ws://192.168.1.228:19095/backend
+# sparkz is the default; use local for a server running on this MacBook
+export OMNI_BACKEND=sparkz
+# Or target the local upstream server instead:
+# export OMNI_BACKEND=local
+# Optional: explicit URL override (takes precedence over OMNI_BACKEND)
+# export OMNI_BACKEND_URL=ws://192.168.1.228:19095/backend
 # Optional: enable POST /search via Serper
 export SERPER_API_KEY=...
 
@@ -40,11 +45,23 @@ Open:
 - Modular UI: <http://localhost:7860/>
 - Standalone Omni UI: <http://localhost:7861/>
 
+## Backend Selection
+
+`OMNI_BACKEND` accepts two presets:
+
+- `sparkz` (default): `ws://192.168.1.228:19095/backend`
+- `local`: `ws://127.0.0.1:19095/backend`
+
+`OMNI_BACKEND_URL` is an explicit override and takes precedence over `OMNI_BACKEND`; an explicitly empty value leaves the backend unconfigured. The `create_app(omni_backend_url=...)` argument likewise overrides environment settings. If `OMNI_BACKEND` is unset, `sparkz` is used. Invalid or empty `OMNI_BACKEND` values raise `ValueError` when the app is created; set a valid preset or an explicit `OMNI_BACKEND_URL` instead.
+
+Selecting `local` only changes the upstream URL. It still requires an upstream `llama-omni-server` and the local MiniCPM-o model weights; this app does not start model inference itself.
+
 ## Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
-| `OMNI_BACKEND_URL` | `ws://192.168.1.228:19095/backend` | Upstream `llama-omni-server` full-duplex WebSocket URL |
+| `OMNI_BACKEND` | `sparkz` | Backend preset: `sparkz` or `local` |
+| `OMNI_BACKEND_URL` | unset | Explicit upstream `llama-omni-server` full-duplex WebSocket URL; overrides `OMNI_BACKEND` (empty disables the backend) |
 | `SERPER_API_KEY` | unset | Optional Serper.dev API key enabling `POST /search` (returns `503` when unset) |
 | `HOST` | `0.0.0.0` | Bind host when running `python server.py` |
 | `PORT` | `7861` | Bind port when running `python server.py` |
@@ -65,7 +82,7 @@ uv run --directory omni_demo python -m pytest -q tests -m "not live"
 # Lint
 uv run --directory omni_demo ruff check .
 
-# Live integration tests (auto-boots an ephemeral omni_demo server against OMNI_BACKEND_URL)
+# Live integration tests (auto-boots against the OMNI_BACKEND preset or OMNI_BACKEND_URL override)
 uv run --directory omni_demo python -m pytest -q -m live tests/test_live.py
 
 # Or run against an already-running server via OMNI_LIVE_URL

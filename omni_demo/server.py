@@ -23,6 +23,12 @@ except ImportError:  # pragma: no cover - when imported as omni_demo.server
 logger = logging.getLogger("omni_demo.server")
 
 DEFAULT_OMNI_BACKEND_URL = "ws://192.168.1.228:19095/backend"
+SPARKZ_OMNI_BACKEND_URL = DEFAULT_OMNI_BACKEND_URL
+LOCAL_OMNI_BACKEND_URL = "ws://127.0.0.1:19095/backend"
+OMNI_BACKEND_PRESETS = {
+    "sparkz": SPARKZ_OMNI_BACKEND_URL,
+    "local": LOCAL_OMNI_BACKEND_URL,
+}
 SERPER_URL = "https://google.serper.dev/search"
 MAX_RESULTS = 5
 ROOT_DIR = Path(__file__).resolve().parent
@@ -80,14 +86,30 @@ def _error_event(error_type: str, message: str, *, code: str | None = None) -> d
     return {"type": "error", "event_id": f"event_{uuid4().hex}", "error": error}
 
 
+def resolve_backend_url(omni_backend_url: str | None = None) -> str:
+    """Resolve an explicit URL, URL environment override, or named backend preset."""
+    if omni_backend_url is not None:
+        return omni_backend_url.strip()
+    if "OMNI_BACKEND_URL" in os.environ:
+        return os.environ["OMNI_BACKEND_URL"].strip()
+
+    preset = os.environ.get("OMNI_BACKEND", "sparkz").strip().lower()
+    if not preset:
+        raise ValueError("OMNI_BACKEND is empty; expected 'sparkz' or 'local'")
+    try:
+        return OMNI_BACKEND_PRESETS[preset]
+    except KeyError as exc:
+        raise ValueError(f"Invalid OMNI_BACKEND {preset!r}; expected 'sparkz' or 'local'") from exc
+
+
 def create_app(omni_backend_url: str | None = None) -> FastAPI:
     """Create the standalone Omni demo FastAPI application."""
+    # Fail fast on invalid presets while retaining dynamic environment lookup below.
+    resolve_backend_url(omni_backend_url)
     slot = _OmniSlot()
 
     def get_backend_url() -> str:
-        if omni_backend_url is not None:
-            return omni_backend_url.strip()
-        return os.environ.get("OMNI_BACKEND_URL", DEFAULT_OMNI_BACKEND_URL).strip()
+        return resolve_backend_url(omni_backend_url)
 
     def get_serper_key() -> str:
         return os.environ.get("SERPER_API_KEY", "").strip()
